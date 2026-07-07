@@ -63,9 +63,10 @@
 <div id="overlay">
   <h1>PHASE-LIFT <span>STEREOSCOPE</span></h1>
   <p>
-    Each pixel is lifted into the fourth dimension by a <em>generalized phase</em>:
-    the angle of its opponent-color vector where chroma exists, blending into the
-    angle of its local spatial oscillation where it doesn't — never brightness,
+    Each pixel is lifted into the fourth dimension by a <em>generalized phase</em>
+    with three registers: <em>chromatic</em> (the opponent-color angle), <em>spatial</em>
+    (the local oscillation angle), and — for the live camera — <em>temporal</em>
+    (the phase velocity between frames: real motion parallax). Never brightness,
     saturation, or channel values as the depth signal. The phase places each pixel
     on a <em>Hopf fiber</em> of the 3-sphere, the two eyes receive the two chiral
     families of 4-D rotation — <em>left-isoclinic</em> and <em>right-isoclinic</em> —
@@ -143,6 +144,8 @@ const DEPTH_FRAG = `
 precision highp float;
 varying vec2 vUV;
 uniform sampler2D uCam;
+uniform sampler2D uPrev;    /* previous frame's phasor field (gb channels) */
+uniform float uTemporal;    /* 1 = camera (time exists), 0 = still image */
 uniform vec2 uTexel;
 
 /* blended unit phasor of the generalized phase at a point */
@@ -201,15 +204,72 @@ float pseudoAngle(vec2 v){
   return (v.y < 0.0) ? -p : p;
 }
 
+/* ---------- DEMODULATION REGISTER ----------
+   A sinusoidal carrier pushed through the image (Fourier-
+   transform-profilometry style): intensity is correlated
+   against a fixed-frequency sine/cosine pair along x over a
+   window of 8 taps at quarter-period spacing. The taps span
+   whole periods, so the DC term cancels exactly (brightness-
+   invariant) and contrast scales both components equally
+   (angle-invariant). The response phase — the carrier's local
+   deviation — is read as relief. */
+vec2 demodPhasor(vec2 uv, vec2 iso){
+  const float STEP = 0.010416667;      /* (1/24)/4: quarter period */
+  vec2 acc = vec2(0.0);
+  for (int k = 0; k < 8; k++){
+    float fk = float(k);
+    /* carrier at quarter-period steps: exact {1,0,-1,0} lattice */
+    vec2 cw = vec2(cos(1.5707963 * fk), sin(1.5707963 * fk));
+    vec3 s = texture2D(uCam, uv + vec2((fk - 3.5) * STEP * iso.x, 0.0)).rgb;
+    acc += ((s.r + s.g + s.b) * 0.33333) * cw;
+  }
+  float m = length(acc);
+  return m > 1e-5 ? acc / m : vec2(1.0, 0.0);
+}
+
 void main(){
   vec2 iso = vec2(uTexel.x / uTexel.y, 1.0);
   float R = 0.5 * ringCoherence(vUV, 0.02, iso)
           + 0.5 * ringCoherence(vUV, 0.05, iso);
   vec2 pc = phasor(vUV, iso);
-  /* injective phase->stratum map via the pseudo-angle:
-     (-2,2] * 0.25 + 0.5  ->  (0,1] */
-  float z = R * 0.8 + 0.2 * (pseudoAngle(pc) * 0.25 + 0.5);
-  gl_FragColor = vec4(vec3(z), 1.0);
+  /* injective phase->stratum map via the pseudo-angle */
+  float strata = pseudoAngle(pc) * 0.25 + 0.5;
+
+  /* ---------- TEMPORAL PHASE (the third phase) ----------
+     The camera feed is a 4-D signal: (x, y, phase, t). The
+     rotation of the generalized phasor between frames is the
+     PHASE VELOCITY — and under camera translation, near
+     surfaces sweep phase past a pixel faster than far ones:
+     motion parallax, real geometric depth. Measured entirely
+     in Cartesian phasor space as a cosine distance:
+         v = (1 - dot(pc_now, pc_prev)) / 2
+     No angle is ever extracted. Stills have no time axis, so
+     uTemporal gates the term to zero and the still pipeline is
+     untouched. */
+  vec2 pcPrev = texture2D(uPrev, vUV).gb * 2.0 - 1.0;
+  float vel = 0.5 * (1.0 - dot(pc, pcPrev));
+
+  /* PINHOLE INVERSE-DEPTH: u = fx*X/Z + cx  =>  under camera
+     translation the image flow magnitude goes as f*T/Z, so
+     Z ∝ 1/flow. Phase velocity is the flow proxy; the bounded
+     map zT = 1/(1 + K*vel) is inverse-depth up to the unknown
+     scale f*T (monocular SfM's inherent scale ambiguity):
+     vel -> 0 gives zT -> 1 (far: disparity vanishes at
+     infinity), vel large gives zT -> 0 (near). */
+  float zT = 1.0 / (1.0 + 6.0 * vel);
+
+  /* demodulation register: carrier phase deviation as relief */
+  float demod = pseudoAngle(demodPhasor(vUV, iso)) * 0.25 + 0.5;
+
+  /* weights sum to 1.0 in both modes (T = uTemporal) */
+  float T = uTemporal;
+  float z = R      * (0.65 - 0.25 * T)
+          + strata * 0.15
+          + demod  * (0.20 - 0.10 * T)
+          + zT     * (0.35 * T);
+
+  /* r = depth; gb = this frame's phasor, for the next frame */
+  gl_FragColor = vec4(z, pc * 0.5 + 0.5, 1.0);
 }`;
 
 const MESH_VERT = `
@@ -219,6 +279,8 @@ uniform sampler2D uDepth;
 uniform float uEye;              /* +1 = left pane (right eye), -1 = right pane */
 uniform float uTheta;            /* isoclinic rotation angle */
 uniform vec2  uFit;              /* contain-fit scale */
+uniform vec2  uZNorm;            /* (scene z min, 1/range): Z normalized
+                                    across the scene to [0,1] */
 
 /* Hopf-fiber lift + chiral isoclinic rotation, CLOSED FORM.
    On the Clifford-torus fiber (eta = pi/4), the lifted point is
@@ -239,6 +301,11 @@ void main(){
     + texture2D(uDepth, aUV + vec2(-0.04, 0.0)).r * 0.15
     + texture2D(uDepth, aUV + vec2(0.0,  0.04)).r * 0.15
     + texture2D(uDepth, aUV + vec2(0.0, -0.04)).r * 0.15;
+
+  /* scene normalization: Z rescaled so the frame's own min..max
+     spans [0,1] — full use of the fiber quarter-turn and the
+     tesseract's w extent regardless of the scene's raw range */
+  d = clamp((d - uZNorm.x) * uZNorm.y, 0.0, 1.0);
 
   float psi = d * 1.5707963;     /* monotone quarter-turn */
   float qz = 0.70710678 * cos(psi);
@@ -347,8 +414,10 @@ gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
 const aUV = gl.getAttribLocation(progMesh, 'aUV');
 
 const UD = {
-  cam:   gl.getUniformLocation(progDepth, 'uCam'),
-  texel: gl.getUniformLocation(progDepth, 'uTexel'),
+  cam:      gl.getUniformLocation(progDepth, 'uCam'),
+  prev:     gl.getUniformLocation(progDepth, 'uPrev'),
+  temporal: gl.getUniformLocation(progDepth, 'uTemporal'),
+  texel:    gl.getUniformLocation(progDepth, 'uTexel'),
 };
 const UM = {
   cam:   gl.getUniformLocation(progMesh, 'uCam'),
@@ -357,6 +426,7 @@ const UM = {
   theta: gl.getUniformLocation(progMesh, 'uTheta'),
   fit:   gl.getUniformLocation(progMesh, 'uFit'),
   sub:   gl.getUniformLocation(progMesh, 'uSub'),
+  znorm: gl.getUniformLocation(progMesh, 'uZNorm'),
 };
 
 function makeTex(){
@@ -371,13 +441,42 @@ function makeTex(){
 const camTex = makeTex();
 
 const DSIZE = 96;
-const depthTex = makeTex();
-gl.bindTexture(gl.TEXTURE_2D, depthTex);
-gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, DSIZE, DSIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-const fbo = gl.createFramebuffer();
-gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, depthTex, 0);
-gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+/* ping-pong pair: each depth pass reads the other's phasor field */
+function makeDepthTarget(){
+  const t = makeTex();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, DSIZE, DSIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { tex: t, fbo: f };
+}
+const depthAB = [makeDepthTarget(), makeDepthTarget()];
+let ping = 0;   /* index of the MOST RECENTLY written target */
+
+/* scene Z normalization: min/max of the depth surface, smoothed
+   over time so the stereo depth doesn't pump frame-to-frame */
+const zNorm = { min: 0.0, inv: 1.0 };
+const zPix = new Uint8Array(DSIZE * DSIZE * 4);
+function measureZRange(fboRef, instant){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboRef);
+  gl.readPixels(0, 0, DSIZE, DSIZE, gl.RGBA, gl.UNSIGNED_BYTE, zPix);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  let mn = 255, mx = 0;
+  for (let i = 0; i < zPix.length; i += 4){
+    const v = zPix[i];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  const nmin = mn / 255;
+  const ninv = 255 / Math.max(mx - mn, 8);   /* floor: don't amplify noise */
+  if (instant){ zNorm.min = nmin; zNorm.inv = ninv; }
+  else{        /* exponential smoothing against flicker */
+    zNorm.min += (nmin - zNorm.min) * 0.15;
+    zNorm.inv += (ninv - zNorm.inv) * 0.15;
+  }
+}
 
 const video = document.createElement('video');
 video.playsInline = true; video.muted = true;
@@ -385,6 +484,7 @@ video.playsInline = true; video.muted = true;
 /* ---------- state & scheduling ---------- */
 let mode = null;                 /* 'camera' | 'image' | null */
 let rafId = 0;
+let frameCount = 0;
 let srcW = 1280, srcH = 720;
 const subL = new Float32Array(3);
 const subR = new Float32Array(3);
@@ -398,8 +498,8 @@ function resize(){
 addEventListener('resize', resize);
 resize();
 
-function renderDepth(target, size){
-  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+function renderDepth(targetFbo, size, prevTex, temporal){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
   gl.viewport(0, 0, size, size);
   gl.useProgram(progDepth);
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
@@ -408,6 +508,10 @@ function renderDepth(target, size){
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, camTex);
   gl.uniform1i(UD.cam, 0);
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, prevTex);
+  gl.uniform1i(UD.prev, 2);
+  gl.uniform1f(UD.temporal, temporal);
   gl.uniform2f(UD.texel, 1/srcW, 1/srcH);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -423,7 +527,7 @@ function renderMesh(){
   gl.bindTexture(gl.TEXTURE_2D, camTex);
   gl.uniform1i(UM.cam, 0);
   gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, depthTex);
+  gl.bindTexture(gl.TEXTURE_2D, depthAB[ping].tex);   /* latest depth */
   gl.uniform1i(UM.depth, 1);
 
   const W = canvas.width, H = canvas.height;
@@ -433,6 +537,7 @@ function renderMesh(){
     Math.max(paneAR / srcAR, 1.0),
     Math.max(srcAR / paneAR, 1.0));
   gl.uniform1f(UM.theta, (slider.value / 100) * 0.14);
+  gl.uniform2f(UM.znorm, zNorm.min, zNorm.inv);
 
   gl.clearColor(0, 0, 0, 1);
   gl.clear(gl.COLOR_BUFFER_BIT);
@@ -464,7 +569,12 @@ function cameraLoop(){
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
     srcW = video.videoWidth  || srcW;
     srcH = video.videoHeight || srcH;
-    renderDepth(fbo, DSIZE);
+    /* ping-pong: write the stale target, reading the fresh one's
+       phasor field as the previous frame */
+    const next = 1 - ping;
+    renderDepth(depthAB[next].fbo, DSIZE, depthAB[ping].tex, 1.0);
+    ping = next;
+    if ((frameCount++ % 6) === 0) measureZRange(depthAB[ping].fbo, false);
   }
   renderMesh();
   rafId = requestAnimationFrame(cameraLoop);
@@ -496,7 +606,8 @@ async function loadImage(file){
     bmp.close();
     errBox.style.display = 'none';
     enterViewer();
-    renderDepth(fbo, DSIZE);   /* once per image — depth is static */
+    renderDepth(depthAB[ping].fbo, DSIZE, depthAB[1 - ping].tex, 0.0);   /* once per image — no time axis */
+    measureZRange(depthAB[ping].fbo, true);
     renderMesh();
   }catch(e){ fail('Could not read that image: ' + e.message); }
 }
@@ -556,7 +667,7 @@ document.getElementById('export').addEventListener('click', () => {
   const exFbo = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, exFbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, exTex, 0);
-  renderDepth(exFbo, ESIZE);
+  renderDepth(exFbo, ESIZE, depthAB[ping].tex, 0.0);
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, exFbo);
   const px = new Uint8Array(ESIZE * ESIZE * 4);
@@ -564,6 +675,19 @@ document.getElementById('export').addEventListener('click', () => {
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   gl.deleteFramebuffer(exFbo);
   gl.deleteTexture(exTex);
+
+  /* normalize Z across the scene to [0,1] -> standard image pixels */
+  let mn = 255, mx = 0;
+  for (let i = 0; i < px.length; i += 4){
+    const v = px[i];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  const scale = 255 / Math.max(mx - mn, 1);
+  for (let i = 0; i < px.length; i += 4){
+    const v = Math.round((px[i] - mn) * scale);
+    px[i] = px[i+1] = px[i+2] = v;
+  }
 
   const cnv = document.createElement('canvas');
   cnv.width = ESIZE; cnv.height = ESIZE;
