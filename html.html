@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Phase-Lift Stereoscope</title>
+<style>
+  :root{ --ink:#0b0e14; --frame:#1b2130; --glow:#8ab4ff; --accent:#ffb454; }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;background:var(--ink);overflow:hidden;
+    font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;color:#c7d0e0}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;display:block;touch-action:none}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;gap:18px;
+    background:radial-gradient(ellipse at 50% 40%, #121826 0%, var(--ink) 70%);
+    z-index:10;text-align:center;padding:24px;transition:opacity .5s}
+  #overlay.hidden{opacity:0;pointer-events:none}
+  #overlay h1{font-size:clamp(18px,4vw,28px);font-weight:600;letter-spacing:.14em;color:#e8edf7}
+  #overlay h1 span{color:var(--accent)}
+  #overlay p{max-width:54ch;font-size:clamp(11px,2.4vw,13px);line-height:1.7;opacity:.75}
+  .btnrow{display:flex;gap:14px;flex-wrap:wrap;justify-content:center}
+  #start,#upload{font:inherit;font-size:clamp(13px,3vw,15px);letter-spacing:.2em;
+    padding:14px 34px;border-radius:999px;cursor:pointer;font-weight:700}
+  #start{color:var(--ink);background:var(--glow);border:none}
+  #upload{color:var(--glow);background:transparent;border:2px solid var(--glow)}
+  #switch{font:inherit;font-size:11px;letter-spacing:.08em;cursor:pointer;
+    color:var(--glow);background:transparent;border:1px solid var(--frame);
+    border-radius:999px;padding:4px 12px}
+  #start:focus-visible,#upload:focus-visible,#switch:focus-visible{
+    outline:3px solid var(--accent);outline-offset:3px}
+  #rotate{display:none;font-size:12px;color:var(--accent);letter-spacing:.1em}
+  @media (orientation:portrait){ #rotate{display:block} }
+  #hud{position:fixed;left:50%;bottom:calc(10px + env(safe-area-inset-bottom));
+    transform:translateX(-50%);z-index:5;display:flex;gap:10px;align-items:center;
+    background:rgba(11,14,20,.55);backdrop-filter:blur(6px);
+    border:1px solid var(--frame);border-radius:999px;padding:8px 16px;
+    font-size:11px;letter-spacing:.08em;opacity:0;transition:opacity .4s}
+  #hud.on{opacity:1}
+  #hud label{opacity:.7}
+  #hud .sep{width:1px;height:16px;background:var(--frame)}
+  #hud select{font:inherit;font-size:11px;color:var(--glow);background:var(--ink);
+    border:1px solid var(--frame);border-radius:6px;padding:2px 4px}
+  #export{font:inherit;font-size:11px;letter-spacing:.08em;cursor:pointer;
+    color:var(--accent);background:transparent;border:1px solid var(--frame);
+    border-radius:999px;padding:4px 12px}
+  #export:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+  #depth{width:min(22vw,140px);accent-color:var(--glow)}
+  #subAmt{width:min(16vw,100px);accent-color:var(--accent)}
+  #err{position:fixed;top:12px;left:50%;transform:translateX(-50%);
+    background:#3a1420;border:1px solid #7a2b3c;color:#ffb3c0;
+    padding:8px 14px;border-radius:8px;font-size:12px;z-index:20;display:none;max-width:90vw}
+  .divider{position:fixed;top:0;left:50%;width:2px;height:100vh;
+    background:linear-gradient(#0000, var(--frame) 15%, var(--frame) 85%, #0000);
+    z-index:4;transform:translateX(-1px);opacity:0;transition:opacity .4s}
+  .divider.on{opacity:1}
+</style>
+</head>
+<body>
+
+<canvas id="gl"></canvas>
+<div class="divider" id="divider"></div>
+
+<div id="overlay">
+  <h1>PHASE-LIFT <span>STEREOSCOPE</span></h1>
+  <p>
+    Each pixel is lifted into the fourth dimension by a <em>generalized phase</em>:
+    the angle of its opponent-color vector where chroma exists, blending into the
+    angle of its local spatial oscillation where it doesn't — never brightness,
+    saturation, or channel values as the depth signal. The phase places each pixel
+    on a <em>Hopf fiber</em> of the 3-sphere, the two eyes receive the two chiral
+    families of 4-D rotation — <em>left-isoclinic</em> and <em>right-isoclinic</em> —
+    and the result is plotted along W inside a <em>tesseract</em>, each eye a 4-D
+    viewpoint projecting onto the w = 0 hyperplane. Far strata recede toward the
+    inner cube; the difference between the projections is the disparity.
+  </p>
+  <div class="btnrow">
+    <button id="start">ENGAGE CAMERA</button>
+    <button id="upload" class="alt">UPLOAD IMAGE</button>
+  </div>
+  <input type="file" id="file" accept="image/*" hidden>
+  <div id="rotate">⟳ rotate to landscape for viewing</div>
+</div>
+
+<div id="hud">
+  <label for="depth">x–w rot</label>
+  <input id="depth" type="range" min="0" max="100" value="50" aria-label="Depth strength">
+  <select id="viewMode" aria-label="Viewing method" title="Cross-eyed or parallel viewing">
+    <option value="cross">cross</option>
+    <option value="parallel">parallel</option>
+  </select>
+  <span class="sep"></span>
+  <select id="subEye" aria-label="Which eye to filter">
+    <option value="L">L</option><option value="R">R</option>
+  </select>
+  <select id="subChan" aria-label="Channel to subtract">
+    <option value="0">−R</option><option value="1">−G</option><option value="2">−B</option>
+  </select>
+  <input id="subAmt" type="range" min="0" max="100" value="0" aria-label="Subtraction amount">
+  <span class="sep"></span>
+  <button id="export" title="Export depth map">⤓ depth</button>
+  <button id="switch" title="Change source">⇄ source</button>
+</div>
+
+<div id="err" role="alert"></div>
+
+<script>
+"use strict";
+
+/* ============================================================
+   PHASE-LIFT STEREOPSIS
+   ------------------------------------------------------------
+   PASS 1 (depth, 96x96 FBO): a GENERALIZED PHASE per pixel —
+     · chromatic phase: angle of the opponent-color vector
+       (luma- and saturation-invariant), where chroma exists;
+     · spatial phase: argument of the first circular Fourier
+       harmonic of intensity on a ring (brightness- and
+       contrast-invariant — a phase, not a gradient magnitude),
+       where chroma vanishes.
+     The two are blended as unit phasors, weighted by chroma
+     validity, and the depth value is the ring COHERENCE of the
+     blended phasor field (circular statistics).
+
+   PASS 2 (mesh): depth -> quarter-turn along a Hopf fiber of
+   S3; left pane gets the right-isoclinic rotation q*g, right
+   pane the left-isoclinic g*q; the chiral fiber displacement
+   (w travel) is the disparity. Vertex-mesh warp: continuous by
+   construction.
+
+   Scheduling: camera renders per-frame; a still image renders
+   ON DEMAND only (depth once per load, mesh on control input /
+   resize) — near-zero idle cost.
+   ============================================================ */
+
+const DEPTH_VERT = `
+attribute vec2 aPos;
+varying vec2 vUV;
+void main(){
+  vUV = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+const DEPTH_FRAG = `
+precision highp float;
+varying vec2 vUV;
+uniform sampler2D uCam;
+uniform vec2 uTexel;
+
+/* blended unit phasor of the generalized phase at a point */
+vec2 phasor(vec2 uv, vec2 iso){
+  vec3 c = texture2D(uCam, uv).rgb;
+  float o1 = c.r - c.g;
+  float o2 = (c.r + c.g) * 0.5 - c.b;
+  vec2 chroma = vec2(o1, o2);
+  float m = length(chroma);
+  /* chroma validity: a GATE on which phase is defined, not a
+     depth signal (depth never scales with m) */
+  float w = smoothstep(0.02, 0.10, m);
+
+  vec2 v = vec2(0.0);
+  if (w > 0.001) v += w * (chroma / max(m, 1e-5));
+  if (w < 0.999){
+    /* spatial phase: first circular harmonic of intensity on a
+       6-point ring — DC cancels (brightness-invariant), contrast
+       scales both components equally (angle unaffected) */
+    vec2 h = vec2(0.0);
+    for (int i = 0; i < 6; i++){
+      float a = 1.0471976 * float(i);   /* 2pi/6 */
+      vec2 ca = vec2(cos(a), sin(a));
+      vec3 s = texture2D(uCam, uv + ca * 0.012 * iso).rgb;
+      float I = (s.r + s.g + s.b) * 0.33333;
+      h += I * ca;
+    }
+    float hm = length(h);
+    if (hm > 1e-5) v += (1.0 - w) * (h / hm);
+  }
+  float vm = length(v);
+  return vm > 1e-5 ? v / vm : vec2(1.0, 0.0);
+}
+
+/* ring coherence of the phasor field: resultant length of unit
+   phasors — circular statistics, not a derivative kernel */
+float ringCoherence(vec2 uv, float r, vec2 iso){
+  vec2 acc = vec2(0.0);
+  const float N = 8.0;
+  for (int i = 0; i < 8; i++){
+    float a = 6.2831853 * (float(i) + 0.5) / N;
+    acc += phasor(uv + vec2(cos(a), sin(a)) * r * iso, iso);
+  }
+  return length(acc) / N;
+}
+
+/* PSEUDO-ANGLE (diamond angle): an exact, purely rational
+   bijection circle -> (-2, 2], strictly monotone with atan2.
+   The depth map needs only ORDER and CONTINUITY on the circle —
+   the metric radian value was never load-bearing — so this is
+   not an approximation of atan2, it is the removal of the
+   requirement that atan2 answered. Zero transcendentals, zero
+   polynomial, exact injectivity. Same single seam at ±pi. */
+float pseudoAngle(vec2 v){
+  float p = 1.0 - v.x / max(abs(v.x) + abs(v.y), 1e-8);
+  return (v.y < 0.0) ? -p : p;
+}
+
+void main(){
+  vec2 iso = vec2(uTexel.x / uTexel.y, 1.0);
+  float R = 0.5 * ringCoherence(vUV, 0.02, iso)
+          + 0.5 * ringCoherence(vUV, 0.05, iso);
+  vec2 pc = phasor(vUV, iso);
+  /* injective phase->stratum map via the pseudo-angle:
+     (-2,2] * 0.25 + 0.5  ->  (0,1] */
+  float z = R * 0.8 + 0.2 * (pseudoAngle(pc) * 0.25 + 0.5);
+  gl_FragColor = vec4(vec3(z), 1.0);
+}`;
+
+const MESH_VERT = `
+attribute vec2 aUV;              /* image UV, (0,0) = top-left */
+varying vec2 vUV;
+uniform sampler2D uDepth;
+uniform float uEye;              /* +1 = left pane (right eye), -1 = right pane */
+uniform float uTheta;            /* isoclinic rotation angle */
+uniform vec2  uFit;              /* contain-fit scale */
+
+/* Hopf-fiber lift + chiral isoclinic rotation, CLOSED FORM.
+   On the Clifford-torus fiber (eta = pi/4), the lifted point is
+   q = r(cos psi, sin psi, cos psi, sin psi), r = 1/sqrt(2), and
+   the fiber displacement under the two chiralities reduces
+   exactly (verified against the full Hamilton products) to
+     right-isoclinic (q*g):  dw = qw*(cos t - 1) - qz*sin t
+     left-isoclinic  (g*q):  dw = qw*(cos t - 1) + qz*sin t
+   with qz = r cos psi, qw = r sin psi. Two multiplies and an add
+   where two full quaternion products used to be. */
+
+void main(){
+  vUV = aUV;
+
+  float d =
+      texture2D(uDepth, aUV).r * 0.4
+    + texture2D(uDepth, aUV + vec2( 0.04, 0.0)).r * 0.15
+    + texture2D(uDepth, aUV + vec2(-0.04, 0.0)).r * 0.15
+    + texture2D(uDepth, aUV + vec2(0.0,  0.04)).r * 0.15
+    + texture2D(uDepth, aUV + vec2(0.0, -0.04)).r * 0.15;
+
+  float psi = d * 1.5707963;     /* monotone quarter-turn */
+  float qz = 0.70710678 * cos(psi);
+  float qw = 0.70710678 * sin(psi);
+
+  float ct = cos(uTheta), st = sin(uTheta);
+  /* uEye > 0 = right-isoclinic (left pane in cross view) */
+  float dw = qw * (ct - 1.0) - uEye * st * qz;
+  float shiftX = clamp(dw * 0.5, -0.06, 0.06);
+
+  vec2 ndc = vec2((aUV.x - 0.5) * 2.0, (0.5 - aUV.y) * 2.0);
+
+  /* ---------- THE TESSERACT PROJECTION ----------
+     Depth is plotted VERBATIM along W: the end result becomes a
+     point of the 4-cube, P = (x, y, 0, w), w = depth centered.
+     Each eye is a 4-D viewpoint at (±s, 0, 0, CW), and the point
+     is perspective-projected onto the w = 0 hyperplane — the
+     same projection that nests a tesseract's inner cube inside
+     its outer one:
+         k  = CW / (CW - w)        (4-D perspective divide)
+         x' = ex + (x - ex) * k
+         y' = y * k
+     k is IDENTICAL for both eyes (it depends only on w), so the
+     depth-magnification is pure common mode — the interocular
+     disparity is  2s(1-k) + k*(chiral shift):  a function of w
+     alone, verified constant in x at every depth. Far strata
+     shrink toward the inner cube; near strata swell toward the
+     outer. */
+  float w4 = (d - 0.5) * 0.9;
+  float CW = 6.0;
+  float k  = CW / (CW - w4);
+  float ex = uEye * uTheta * 0.35;
+  float xP = ex + (ndc.x + shiftX - ex) * k;
+  float yP = ndc.y * k;
+
+  gl_Position = vec4(vec2(xP, yP) / uFit, 0.0, 1.0);
+}`;
+
+const MESH_FRAG = `
+precision mediump float;
+varying vec2 vUV;
+uniform sampler2D uCam;
+uniform vec3 uSub;   /* per-eye channel subtraction */
+void main(){
+  vec3 c = texture2D(uCam, vUV).rgb - uSub;
+  gl_FragColor = vec4(max(c, vec3(0.0)), 1.0);
+}`;
+
+const canvas  = document.getElementById('gl');
+const overlay = document.getElementById('overlay');
+const hud     = document.getElementById('hud');
+const divider = document.getElementById('divider');
+const errBox  = document.getElementById('err');
+const slider  = document.getElementById('depth');
+
+const gl = canvas.getContext('webgl', { antialias:false, preserveDrawingBuffer:false });
+if (!gl) fail('WebGL is not available on this device.');
+if (gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) < 1)
+  fail('This device cannot sample textures in vertex shaders.');
+
+function fail(msg){ errBox.textContent = msg; errBox.style.display = 'block'; }
+
+function makeShader(type, src){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail(gl.getShaderInfoLog(s));
+  return s;
+}
+function makeProgram(vs, fs){
+  const p = gl.createProgram();
+  gl.attachShader(p, makeShader(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, makeShader(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail(gl.getProgramInfoLog(p));
+  return p;
+}
+
+const progDepth = makeProgram(DEPTH_VERT, DEPTH_FRAG);
+const progMesh  = makeProgram(MESH_VERT, MESH_FRAG);
+
+/* geometry: fullscreen triangle + indexed grid mesh */
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+const aPosD = gl.getAttribLocation(progDepth, 'aPos');
+
+const G = 96;
+const verts = new Float32Array((G+1)*(G+1)*2);
+let vi = 0;
+for (let y = 0; y <= G; y++)
+  for (let x = 0; x <= G; x++){ verts[vi++] = x/G; verts[vi++] = y/G; }
+const idx = new Uint16Array(G*G*6);
+let ii = 0;
+for (let y = 0; y < G; y++)
+  for (let x = 0; x < G; x++){
+    const a = y*(G+1)+x, b = a+1, c = a+(G+1), dd = c+1;
+    idx[ii++]=a; idx[ii++]=c; idx[ii++]=b;
+    idx[ii++]=b; idx[ii++]=c; idx[ii++]=dd;
+  }
+const meshBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+const idxBuf = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+const aUV = gl.getAttribLocation(progMesh, 'aUV');
+
+const UD = {
+  cam:   gl.getUniformLocation(progDepth, 'uCam'),
+  texel: gl.getUniformLocation(progDepth, 'uTexel'),
+};
+const UM = {
+  cam:   gl.getUniformLocation(progMesh, 'uCam'),
+  depth: gl.getUniformLocation(progMesh, 'uDepth'),
+  eye:   gl.getUniformLocation(progMesh, 'uEye'),
+  theta: gl.getUniformLocation(progMesh, 'uTheta'),
+  fit:   gl.getUniformLocation(progMesh, 'uFit'),
+  sub:   gl.getUniformLocation(progMesh, 'uSub'),
+};
+
+function makeTex(){
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return t;
+}
+const camTex = makeTex();
+
+const DSIZE = 96;
+const depthTex = makeTex();
+gl.bindTexture(gl.TEXTURE_2D, depthTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, DSIZE, DSIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+const fbo = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, depthTex, 0);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+
+/* ---------- state & scheduling ---------- */
+let mode = null;                 /* 'camera' | 'image' | null */
+let rafId = 0;
+let srcW = 1280, srcH = 720;
+const subL = new Float32Array(3);
+const subR = new Float32Array(3);
+
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width  = Math.round(innerWidth  * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  if (mode === 'image') renderMesh();   /* on-demand redraw */
+}
+addEventListener('resize', resize);
+resize();
+
+function renderDepth(target, size){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.viewport(0, 0, size, size);
+  gl.useProgram(progDepth);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(aPosD);
+  gl.vertexAttribPointer(aPosD, 2, gl.FLOAT, false, 0, 0);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.uniform1i(UD.cam, 0);
+  gl.uniform2f(UD.texel, 1/srcW, 1/srcH);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+function renderMesh(){
+  gl.useProgram(progMesh);
+  gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+  gl.enableVertexAttribArray(aUV);
+  gl.vertexAttribPointer(aUV, 2, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.uniform1i(UM.cam, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, depthTex);
+  gl.uniform1i(UM.depth, 1);
+
+  const W = canvas.width, H = canvas.height;
+  const halfW = W >> 1;
+  const srcAR = srcW / srcH, paneAR = halfW / H;
+  gl.uniform2f(UM.fit,
+    Math.max(paneAR / srcAR, 1.0),
+    Math.max(srcAR / paneAR, 1.0));
+  gl.uniform1f(UM.theta, (slider.value / 100) * 0.14);
+
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  /* CROSS view: left pane carries the RIGHT eye's image (+1) —
+     your crossed gaze swaps them back. PARALLEL view: left pane
+     carries the LEFT eye's image (-1). The channel-subtraction
+     settings follow the physical eye, not the pane, so a filter
+     meant for your left eye stays on your left eye in both modes. */
+  const cross = viewModeSel.value === 'cross';
+  const paneEye  = cross ? [ 1.0, -1.0] : [-1.0,  1.0];
+  const paneSub  = cross ? [subR, subL] : [subL, subR];
+
+  gl.viewport(0, 0, halfW, H);
+  gl.uniform1f(UM.eye, paneEye[0]);
+  gl.uniform3fv(UM.sub, paneSub[0]);
+  gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0);
+
+  gl.viewport(halfW, 0, W - halfW, H);
+  gl.uniform1f(UM.eye, paneEye[1]);
+  gl.uniform3fv(UM.sub, paneSub[1]);
+  gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0);
+}
+
+function cameraLoop(){
+  if (mode !== 'camera') return;
+  if (video.readyState >= 2){
+    gl.bindTexture(gl.TEXTURE_2D, camTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+    srcW = video.videoWidth  || srcW;
+    srcH = video.videoHeight || srcH;
+    renderDepth(fbo, DSIZE);
+  }
+  renderMesh();
+  rafId = requestAnimationFrame(cameraLoop);
+}
+
+function enterViewer(){
+  overlay.classList.add('hidden');
+  hud.classList.add('on');
+  divider.classList.add('on');
+  if (screen.orientation && screen.orientation.lock)
+    screen.orientation.lock('landscape').catch(()=>{});
+}
+function stopCamera(){
+  cancelAnimationFrame(rafId);
+  if (video.srcObject){
+    video.srcObject.getTracks().forEach(t => t.stop());
+    video.srcObject = null;
+  }
+}
+
+async function loadImage(file){
+  try{
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    stopCamera();
+    mode = 'image';
+    srcW = bmp.width; srcH = bmp.height;
+    gl.bindTexture(gl.TEXTURE_2D, camTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, bmp);
+    bmp.close();
+    errBox.style.display = 'none';
+    enterViewer();
+    renderDepth(fbo, DSIZE);   /* once per image — depth is static */
+    renderMesh();
+  }catch(e){ fail('Could not read that image: ' + e.message); }
+}
+
+async function startCamera(){
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' },
+               width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    mode = 'camera';
+    errBox.style.display = 'none';
+    enterViewer();
+    cameraLoop();
+  }catch(e){
+    fail('Camera access failed: ' + e.message +
+         ' — this page needs HTTPS (or localhost) and camera permission.');
+  }
+}
+
+/* redraw a still image only when an input actually changes */
+function onControlInput(){ if (mode === 'image') renderMesh(); }
+
+/* ---------- controls ---------- */
+const fileInput  = document.getElementById('file');
+const subEyeSel  = document.getElementById('subEye');
+const subChanSel = document.getElementById('subChan');
+const subAmtSl   = document.getElementById('subAmt');
+const viewModeSel = document.getElementById('viewMode');
+
+viewModeSel.addEventListener('change', onControlInput);
+
+function updateSub(){
+  const tgt = subEyeSel.value === 'L' ? subL : subR;
+  tgt.fill(0);
+  tgt[+subChanSel.value] = subAmtSl.value / 100;
+  onControlInput();
+}
+subEyeSel.addEventListener('change', () => {
+  const t = subEyeSel.value === 'L' ? subL : subR;
+  subAmtSl.value = Math.round((t[0] || t[1] || t[2]) * 100);
+});
+subChanSel.addEventListener('change', updateSub);
+subAmtSl.addEventListener('input', updateSub);
+slider.addEventListener('input', onControlInput);
+
+/* ---------- depth map export (512x512 re-render) ---------- */
+document.getElementById('export').addEventListener('click', () => {
+  if (!mode) return;
+  const ESIZE = 512;
+  const exTex = makeTex();
+  gl.bindTexture(gl.TEXTURE_2D, exTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ESIZE, ESIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const exFbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, exFbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, exTex, 0);
+  renderDepth(exFbo, ESIZE);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, exFbo);
+  const px = new Uint8Array(ESIZE * ESIZE * 4);
+  gl.readPixels(0, 0, ESIZE, ESIZE, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.deleteFramebuffer(exFbo);
+  gl.deleteTexture(exTex);
+
+  const cnv = document.createElement('canvas');
+  cnv.width = ESIZE; cnv.height = ESIZE;
+  const ctx = cnv.getContext('2d');
+  const img = ctx.createImageData(ESIZE, ESIZE);
+  for (let y = 0; y < ESIZE; y++){
+    const src = (ESIZE - 1 - y) * ESIZE * 4;
+    img.data.set(px.subarray(src, src + ESIZE * 4), y * ESIZE * 4);
+  }
+  ctx.putImageData(img, 0, 0);
+  const a = document.createElement('a');
+  a.download = 'phase-lift-depth-map.png';
+  a.href = cnv.toDataURL('image/png');
+  a.click();
+});
+
+document.getElementById('start').addEventListener('click', startCamera);
+document.getElementById('upload').addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => {
+  if (fileInput.files && fileInput.files[0]) loadImage(fileInput.files[0]);
+  fileInput.value = '';
+});
+document.getElementById('switch').addEventListener('click', () => {
+  stopCamera();
+  mode = null;
+  hud.classList.remove('on');
+  divider.classList.remove('on');
+  overlay.classList.remove('hidden');
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden){ cancelAnimationFrame(rafId); return; }
+  if (mode === 'camera') cameraLoop();
+  else if (mode === 'image') renderMesh();
+});
+</script>
+</body>
+</html>
